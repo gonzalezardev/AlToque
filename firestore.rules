@@ -1,0 +1,121 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+
+    // Usuario suspendido (2 strikes => 15 días) no puede crear turnos ni postulaciones
+    function notSuspended() {
+      let u = get(/databases/$(database)/documents/users/$(me())).data;
+      return u.get('suspendedUntil', null) == null || u.suspendedUntil < request.time;
+    }
+
+    // ¿Puede `me()` ver el contacto de `userId` en el turno `slotId`? Solo si el turno está confirmado
+    // y ambos son las dos partes (banda y músico confirmado).
+    function canSeeContact(slotId, userId) {
+      let s = get(/databases/$(database)/documents/slots/$(slotId)).data;
+      return s.status == 'confirmed'
+        && me() in [s.creatorId, s.confirmedMusicianId]
+        && userId in [s.creatorId, s.confirmedMusicianId];
+    }
+
+    // ---------- USERS ----------
+    match /users/{uid} {
+      allow read: if signedIn();
+
+      allow create: if signedIn() && me() == uid
+        && request.resource.data.strikes == 0
+        && request.resource.data.suspendedUntil == null
+        && request.resource.data.reviewsCount == 0;
+
+      // El dueño edita su perfil, pero no los campos de reputación...
+      allow update: if signedIn() && me() == uid
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['ratingAvg', 'reviewsCount', 'tagsCount', 'strikes', 'suspendedUntil']);
+
+      // ...que se recalculan al revelar una reseña (MVP: del lado cliente; ver README).
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['ratingAvg', 'reviewsCount', 'tagsCount', 'strikes', 'suspendedUntil']);
+
+      // WhatsApp propio: solo lectura/escritura del dueño
+      match /private/{doc} {
+        allow read, write: if signedIn() && me() == uid;
+      }
+    }
+
+    // ---------- SLOTS ----------
+    match /slots/{slotId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn() && notSuspended()
+        && request.resource.data.creatorId == me()
+        && request.resource.data.status == 'open'
+        && request.resource.data.confirmedMusicianId == null
+        && request.resource.data.dateTime > request.time
+        && request.resource.data.mode in ['ensayo', 'sos']
+        && (request.resource.data.mode == 'ensayo'
+              ? (request.resource.data.amount == 0 && request.resource.data.costType == 'covered')
+              : (request.resource.data.amount > 0 && request.resource.data.costType == 'paid'));
+
+      // La banda confirma / cancela
+      allow update: if signedIn() && resource.data.creatorId == me()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'confirmedMusicianId', 'reviewedBy']);
+
+      // El músico confirmado solo marca que ya calificó
+      allow update: if signedIn() && resource.data.confirmedMusicianId == me()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reviewedBy']);
+
+      // Contacto (WhatsApp) de cada parte, copiado al postularse / publicar
+      match /private/{userId} {
+        allow create, update: if signedIn() && me() == userId;
+        allow read: if signedIn() && (me() == userId || canSeeContact(slotId, userId));
+      }
+    }
+
+    // ---------- APPLICATIONS (id = slotId_musicianId) ----------
+    match /applications/{appId} {
+      allow read: if signedIn()
+        && (resource.data.musicianId == me() || resource.data.creatorId == me());
+
+      allow create: if signedIn() && notSuspended()
+        && request.resource.data.musicianId == me()
+        && appId == request.resource.data.slotId + '_' + me()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.creatorId != me()
+        && get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.status == 'open'
+        && get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.creatorId
+             == request.resource.data.creatorId;
+
+      allow update: if signedIn() && resource.data.creatorId == me()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+    }
+
+    // ---------- REVIEWS (id = slotId_fromUserId) ----------
+    match /reviews/{reviewId} {
+      // Reseñas a ciegas: solo visibles las reveladas (o las propias)
+      allow read: if signedIn()
+        && (resource.data.isVisible == true || resource.data.fromUserId == me());
+
+      allow create: if signedIn()
+        && request.resource.data.fromUserId == me()
+        && reviewId == request.resource.data.slotId + '_' + me()
+        && request.resource.data.isVisible == false
+        && request.resource.data.stars >= 1 && request.resource.data.stars <= 5
+        && get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.status == 'confirmed'
+        && get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.dateTime < request.time
+        && me() in [
+             get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.creatorId,
+             get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.confirmedMusicianId]
+        && request.resource.data.toUserId in [
+             get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.creatorId,
+             get(/databases/$(database)/documents/slots/$(request.resource.data.slotId)).data.confirmedMusicianId]
+        && request.resource.data.toUserId != me();
+
+      allow update: if signedIn() && resource.data.fromUserId == me()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isVisible']);
+    }
+  }
+}
